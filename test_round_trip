@@ -1,0 +1,355 @@
+"""
+test_roundtrip.py
+~~~~~~~~~~~~~~~~~
+Tests for correctness of the full tokenizer pipeline.
+
+Run with:
+    cd tokenizer
+    python -m pytest tests/ -v
+
+Or just:
+    python tests/test_roundtrip.py
+"""
+
+from __future__ import annotations
+
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import pytest
+from tokenizer.normalize import Normalizer, normalize
+from tokenizer.pretokenize import pre_tokenize, GPT2_PATTERN
+from tokenizer.byte_utils import BYTE_ENCODER, BYTE_DECODER, bytes_to_symbols, symbols_to_bytes
+from tokenizer.bpe_train import train_bpe, build_word_vocab, ByteLevelBPEModel
+from tokenizer.decode import decode, tokens_to_text
+from tokenizer.tokenizer import Tokenizer
+
+
+# ===========================================================================
+# 1. Normalization tests
+# ===========================================================================
+
+class TestNormalize:
+    def test_nfc_composition(self):
+        # "é" as two code points (e + combining acute) → one code point
+        composed = "\u00e9"
+        decomposed = "e\u0301"
+        assert normalize(decomposed) == composed
+
+    def test_strips_zero_width(self):
+        text = "hello\u200bworld"   # zero-width space
+        assert "\u200b" not in normalize(text)
+
+    def test_strips_bom(self):
+        text = "\ufeffHello"
+        assert normalize(text) == "Hello"
+
+    def test_preserves_newlines(self):
+        text = "line one\nline two\n\nParagraph two"
+        result = normalize(text)
+        assert "\n" in result
+
+    def test_collapses_horizontal_whitespace(self):
+        text = "hello   world"
+        assert normalize(text, collapse_whitespace=True) == "hello world"
+
+    def test_does_not_lowercase_by_default(self):
+        assert normalize("Hello World") == "Hello World"
+
+    def test_lowercase_option(self):
+        assert normalize("Hello", lowercase=True) == "hello"
+
+    def test_preserves_math_symbols(self):
+        text = "∑ ∫ √ ≤ ≥ ∈ ∉ ∅"
+        result = normalize(text)
+        assert "∑" in result and "∫" in result
+
+    def test_preserves_code_chars(self):
+        code = "def foo(x: int) -> bool:\n    return x > 0"
+        result = normalize(code)
+        assert "def foo" in result
+        assert "return x > 0" in result
+
+    def test_callable(self):
+        n = Normalizer()
+        assert n("hello") == "hello"
+
+
+# ===========================================================================
+# 2. Byte utilities tests
+# ===========================================================================
+
+class TestByteUtils:
+    def test_encoder_is_bijective(self):
+        assert len(BYTE_ENCODER) == 256
+        assert len(BYTE_DECODER) == 256
+        # All values are distinct
+        assert len(set(BYTE_ENCODER.values())) == 256
+
+    def test_roundtrip_all_bytes(self):
+        for b in range(256):
+            sym = BYTE_ENCODER[b]
+            assert BYTE_DECODER[sym] == b, f"Failed for byte {b}"
+
+    def test_space_is_capital_g_with_cedilla(self):
+        # Space (0x20) should map to Ġ (U+0120) — the iconic GPT-2 marker
+        assert BYTE_ENCODER[0x20] == "Ġ"
+
+    def test_bytes_to_symbols_roundtrip(self):
+        raw = b"Hello, world! \x00\xff"
+        symbols = bytes_to_symbols(raw)
+        assert symbols_to_bytes(symbols) == raw
+
+
+# ===========================================================================
+# 3. Pre-tokenization tests
+# ===========================================================================
+
+class TestPreTokenize:
+    def test_space_is_absorbed_into_next_word(self):
+        tokens = pre_tokenize("hello world")
+        # "world" should start with the Ġ (space) symbol, not be a separate token
+        joined = "".join(tokens)
+        # The space byte (Ġ) should appear inside a token, not alone
+        assert BYTE_ENCODER[0x20] in joined   # Ġ present
+        # No standalone Ġ token
+        standalone_space = BYTE_ENCODER[0x20]
+        assert standalone_space not in tokens   # not its own token
+
+    def test_contraction_split(self):
+        # "don't" → ["don", "'t"]  (contraction captured first)
+        raw_tokens = GPT2_PATTERN.findall("don't")
+        assert "'t" in raw_tokens or "'t" in raw_tokens
+
+    def test_empty_string(self):
+        assert pre_tokenize("") == []
+
+    def test_math_preserved(self):
+        tokens = pre_tokenize("x^2 + y^2 = r^2")
+        assert len(tokens) > 0
+
+    def test_newline_preserved(self):
+        tokens = pre_tokenize("line1\nline2")
+        joined_bytes = b"".join(
+            bytes([BYTE_DECODER[ch] for ch in tok]) for tok in tokens
+        )
+        assert b"\n" in joined_bytes
+
+    def test_unicode_text(self):
+        tokens = pre_tokenize("café")
+        assert len(tokens) > 0
+        # Reconstruct: join symbols → decode bytes
+        all_syms = "".join(tokens)
+        raw = bytes(BYTE_DECODER[ch] for ch in all_syms)
+        assert raw.decode("utf-8") == "café"
+
+
+# ===========================================================================
+# 4. BPE training tests
+# ===========================================================================
+
+SMALL_CORPUS = [
+    "the cat sat on the mat",
+    "the cat in the hat",
+    "the dog sat on the log",
+    "a cat and a hat and a mat",
+    "cats are not dogs",
+    "the cat sat by the mat",
+    "def add(a, b): return a + b",
+    "for i in range(10): print(i)",
+    "x = 1 + 2 * 3",
+]
+
+
+def _make_small_tokenizer(num_merges: int = 50) -> Tokenizer:
+    """Build a tiny tokenizer on SMALL_CORPUS for fast unit tests."""
+    return Tokenizer.train(SMALL_CORPUS, num_merges=num_merges, min_frequency=1)
+
+
+class TestBPETraining:
+    def test_base_bytes_in_vocab(self):
+        tok = _make_small_tokenizer()
+        # All 256 byte symbols must be present
+        for b in range(256):
+            sym = BYTE_ENCODER[b]
+            assert sym in tok.model.token_to_id, f"Byte {b} missing from vocab"
+
+    def test_special_tokens_have_lowest_ids(self):
+        tok = _make_small_tokenizer()
+        special_ids = [tok.model.token_to_id[s] for s in tok.model.special_tokens]
+        non_special_ids = [
+            v for k, v in tok.model.token_to_id.items()
+            if k not in set(tok.model.special_tokens)
+        ]
+        assert max(special_ids) < min(non_special_ids)
+
+    def test_merges_are_ordered(self):
+        tok = _make_small_tokenizer()
+        for rank, pair in enumerate(tok.model.merges):
+            assert tok.model.merge_ranks[pair] == rank
+
+    def test_vocab_size_grows_with_merges(self):
+        tok_small = _make_small_tokenizer(num_merges=10)
+        tok_large = _make_small_tokenizer(num_merges=50)
+        assert tok_large.vocab_size >= tok_small.vocab_size
+
+    def test_no_end_of_word_token_in_vocab(self):
+        tok = _make_small_tokenizer()
+        for token in tok.model.token_to_id:
+            assert "</w>" not in token, f"Found </w> in token {token!r}"
+
+
+# ===========================================================================
+# 5. Round-trip tests — the most important
+# ===========================================================================
+
+class TestRoundTrip:
+    """
+    Core correctness tests: decode(encode(normalize(text))) == normalize(text)
+    for a variety of inputs.
+    """
+
+    @pytest.fixture(scope="class")
+    def tok(self):
+        return _make_small_tokenizer(num_merges=100)
+
+    SAMPLES = [
+        "Hello, world!",
+        "the cat sat on the mat",
+        "def foo(x): return x * 2",
+        "x^2 + y^2 = r^2",
+        "café",
+        "   leading and trailing spaces   ",
+        "line1\nline2\nline3",
+        "don't stop won't stop",
+        "1 + 1 = 2; 3 * 4 = 12",
+        "∑(i=1..n) i = n(n+1)/2",
+    ]
+
+    def test_roundtrip_samples(self, tok):
+        normalizer = Normalizer()
+        for text in self.SAMPLES:
+            normed = normalizer(text)
+            ids = tok.encode(text)
+            recovered = tok.decode(ids, errors="strict")
+            assert recovered == normed, (
+                f"\nInput   : {text!r}"
+                f"\nNormed  : {normed!r}"
+                f"\nDecoded : {recovered!r}"
+                f"\nIDs     : {ids}"
+            )
+
+    def test_roundtrip_longer_text(self, tok):
+        text = " ".join(SMALL_CORPUS)
+        normalizer = Normalizer()
+        normed = normalizer(text)
+        ids = tok.encode(text)
+        recovered = tok.decode(ids, errors="strict")
+        assert recovered == normed
+
+    def test_decode_skips_special_tokens(self, tok):
+        ids = [tok.model.bos_id, tok.model.unk_id, tok.model.eos_id]
+        result = tok.decode(ids, skip_special_tokens=True)
+        assert result == ""
+
+    def test_special_tokens_in_output_when_not_skipped(self, tok):
+        ids = tok.encode("hello", add_special_tokens=True)
+        # First and last should be BOS and EOS
+        assert ids[0] == tok.model.bos_id
+        assert ids[-1] == tok.model.eos_id
+
+    def test_empty_string_roundtrip(self, tok):
+        assert tok.decode(tok.encode("")) == ""
+
+    def test_all_ascii_bytes_roundtrip(self, tok):
+        # Every printable ASCII character should survive a round-trip
+        printable_ascii = "".join(chr(i) for i in range(32, 127))
+        normalizer = Normalizer()
+        normed = normalizer(printable_ascii)
+        ids = tok.encode(printable_ascii)
+        recovered = tok.decode(ids, errors="strict")
+        assert recovered == normed
+
+
+# ===========================================================================
+# 6. Serialization tests
+# ===========================================================================
+
+class TestSerialization:
+    def test_save_load_roundtrip(self):
+        import tempfile, os
+        tok = _make_small_tokenizer()
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            path = f.name
+        try:
+            tok.save(path)
+            tok2 = Tokenizer.load(path)
+            assert tok2.model.token_to_id == tok.model.token_to_id
+            assert tok2.model.merges == tok.model.merges
+        finally:
+            os.unlink(path)
+
+    def test_encode_identical_after_reload(self):
+        import tempfile, os
+        tok = _make_small_tokenizer()
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            path = f.name
+        try:
+            tok.save(path)
+            tok2 = Tokenizer.load(path)
+            text = "the cat sat on the mat"
+            assert tok.encode(text) == tok2.encode(text)
+        finally:
+            os.unlink(path)
+
+
+# ===========================================================================
+# Main runner
+# ===========================================================================
+
+if __name__ == "__main__":
+    import unittest
+
+    # Run without pytest for quick manual checks
+    tests = [
+        TestNormalize,
+        TestByteUtils,
+        TestPreTokenize,
+        TestBPETraining,
+        TestRoundTrip,
+        TestSerialization,
+    ]
+
+    pass_count = fail_count = 0
+    normalizer_fix = Normalizer()
+    tok_fixture = _make_small_tokenizer(num_merges=100)
+
+    for cls in tests:
+        instance = cls()
+        # Inject fixture for TestRoundTrip
+        if hasattr(instance, "tok"):
+            pass
+
+        methods = [m for m in dir(instance) if m.startswith("test_")]
+        for method_name in methods:
+            method = getattr(instance, method_name)
+            # Inject tok fixture for TestRoundTrip
+            try:
+                if cls == TestRoundTrip:
+                    import inspect
+                    sig = inspect.signature(method)
+                    if "tok" in sig.parameters:
+                        method(tok_fixture)
+                    else:
+                        method()
+                else:
+                    method()
+                print(f"  ✓  {cls.__name__}.{method_name}")
+                pass_count += 1
+            except Exception as e:
+                print(f"  ✗  {cls.__name__}.{method_name}: {e}")
+                fail_count += 1
+
+    print(f"\n{pass_count} passed, {fail_count} failed")
+    sys.exit(0 if fail_count == 0 else 1)
