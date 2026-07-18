@@ -36,6 +36,7 @@ from __future__ import annotations
 from typing import Dict, Iterable, List, Sequence
 
 from .byte_utils import BYTE_DECODER, symbols_to_text
+from .bit_utils import symbols_to_text as bit_symbols_to_text
 from .bpe_train import ByteLevelBPEModel
 
 
@@ -115,6 +116,10 @@ def decode(
     if skip_special_tokens:
         special = set(model.special_tokens)
         tokens = [t for t in tokens if t not in special]
+
+    if model.representation == "bit":
+        symbols: List[str] = list("".join(tokens))
+        return bit_symbols_to_text(symbols, errors=errors)
 
     return tokens_to_text(tokens, errors=errors)
 

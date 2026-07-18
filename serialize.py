@@ -41,8 +41,10 @@ def save_model(model: ByteLevelBPEModel, path: Union[str, Path]) -> None:
     payload = {
         "version": _FORMAT_VERSION,
         "special_tokens": list(model.special_tokens),
+        "control_tokens": list(model.control_tokens),
         "merges": [list(pair) for pair in model.merges],
         "token_to_id": model.token_to_id,
+        "representation": model.representation,
     }
     Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -76,10 +78,14 @@ def load_model(path: Union[str, Path]) -> ByteLevelBPEModel:
     merge_ranks = {pair: rank for rank, pair in enumerate(merges)}
     token_to_id = {str(k): int(v) for k, v in payload["token_to_id"].items()}
     special_tokens = tuple(payload.get("special_tokens", list(DEFAULT_SPECIAL_TOKENS)))
+    control_tokens = tuple(payload.get("control_tokens", ()))
+    representation = str(payload.get("representation", "byte"))
 
     return ByteLevelBPEModel(
         merges=merges,
         merge_ranks=merge_ranks,
         token_to_id=token_to_id,
         special_tokens=special_tokens,
+        control_tokens=control_tokens,
+        representation=representation,
     )

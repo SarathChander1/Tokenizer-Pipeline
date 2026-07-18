@@ -33,6 +33,7 @@ from .normalize import Normalizer
 from .pretokenize import pre_tokenize
 from .bpe_train import ByteLevelBPEModel, train_bpe, DEFAULT_SPECIAL_TOKENS
 from .decode import decode as _decode
+from .bit_utils import bit_symbol_inventory, PREFIX_VALUES, RAW_MARKERS
 from .serialize import save_model, load_model
 
 
@@ -56,6 +57,14 @@ class Tokenizer:
     ) -> None:
         self.model = model
         self.normalizer = normalizer or Normalizer()
+
+    @property
+    def representation(self) -> str:
+        return self.model.representation
+
+    def _pretokenize(self, text: str) -> List[str]:
+        """Normalize *text* and convert it to byte-symbol pre-tokens."""
+        return pre_tokenize(self.normalizer(text), representation=self.representation)
 
     # ------------------------------------------------------------------
     # Vocabulary properties
@@ -93,16 +102,13 @@ class Tokenizer:
         -------
         List of integer token ids.
         """
-        # 1. Normalize
-        text = self.normalizer(text)
+        # 1. Normalize + pre-tokenize using the same path as training
+        pre_tokens = self._pretokenize(text)
 
-        # 2. Pre-tokenize (GPT-2 regex → byte-symbol strings)
-        pre_tokens = pre_tokenize(text)
-
-        # 3. BPE encode → subword piece strings
+        # 2. BPE encode → subword piece strings
         pieces = self.model.encode(pre_tokens)
 
-        # 4. Map pieces → integer ids
+        # 3. Map pieces → integer ids
         ids = self.model.tokens_to_ids(pieces)
 
         # 5. Optionally wrap with special tokens
@@ -152,8 +158,7 @@ class Tokenizer:
 
     def tokenize(self, text: str) -> List[str]:
         """Return subword piece strings (not ids) for *text*."""
-        text = self.normalizer(text)
-        return self.model.encode(pre_tokenize(text))
+        return self.model.encode(self._pretokenize(text))
 
     def convert_tokens_to_ids(self, tokens: List[str]) -> List[int]:
         return self.model.tokens_to_ids(tokens)
@@ -189,6 +194,7 @@ class Tokenizer:
         min_frequency: int = 2,
         special_tokens: Sequence[str] = DEFAULT_SPECIAL_TOKENS,
         normalizer: Optional[Normalizer] = None,
+        representation: str = "byte",
         log_every: int = 1000,
     ) -> "Tokenizer":
         """
@@ -215,18 +221,28 @@ class Tokenizer:
         Trained ``Tokenizer`` instance.
         """
         _normalizer = normalizer or Normalizer()
+        base_symbols = None
+        _special_tokens = tuple(special_tokens)
+        _control_tokens: Tuple[str, ...] = ()
+
+        if representation == "bit":
+            base_symbols = bit_symbol_inventory()
+            _control_tokens = tuple(PREFIX_VALUES.values()) + tuple(RAW_MARKERS.values())
 
         def _pipeline() -> Iterator[List[str]]:
             for doc in document_stream:
                 normed = _normalizer(doc)
                 if normed:
-                    yield pre_tokenize(normed)
+                    yield pre_tokenize(normed, representation=representation)
 
         model = train_bpe(
             _pipeline(),
             num_merges=num_merges,
             min_frequency=min_frequency,
-            special_tokens=special_tokens,
+            special_tokens=_special_tokens,
+            control_tokens=_control_tokens,
+            base_symbols=base_symbols,
+            representation=representation,
             log_every=log_every,
         )
         return cls(model, normalizer=_normalizer)

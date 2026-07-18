@@ -3,69 +3,75 @@ pretokenize.py
 ~~~~~~~~~~~~~~
 GPT-2 style regex pre-tokenization for byte-level BPE.
 
-Key design decisions vs the original code
-------------------------------------------
+This module keeps the preprocessing pipeline aligned between training and
+inference:
+
+  normalized text -> regex pre-tokens -> UTF-8 bytes -> printable byte symbols
+
+Key design decisions
+--------------------
 1. Space-prefix encoding (Ġ convention)
-   GPT-2 encodes a leading space AS PART OF the following word's byte
-   sequence.  "hello world" → ["hello", "Ġworld"] not ["hello", " ", "world"].
-   This means the BPE merge table never sees a standalone space token —
-   spaces are merged greedily into whatever follows them, which is exactly
-   what tiktoken does.
+    GPT-2 treats a leading space as part of the following token's byte
+    sequence.  "hello world" becomes ["hello", "Ġworld"] rather than
+    ["hello", " ", "world"].  The merge table therefore learns space-prefixed
+    chunks instead of standalone space tokens.
 
-2. Exact GPT-2 regex
-   The pattern below is the verbatim regex from the GPT-2 paper/repo,
-   compiled with re.UNICODE.  Ordering matters: contractions are matched
-   BEFORE the generic word pattern so "don't" → ["don", "'t"] not
-   ["don't"] (one token) or ["don", "'", "t"] (three tokens).
+2. GPT-2 regex, with a safe fallback
+    When the third-party ``regex`` package is available, we use the standard
+    GPT-2 pattern with Unicode properties.  If it is not installed, we fall
+    back to a close approximation that still works with Python's built-in
+    ``re`` module.
 
-3. Each pre-token is passed through the BYTE_ENCODER before it enters BPE.
-   This converts every byte to a printable Unicode surrogate so that the
-   BPE alphabet consists entirely of printable chars — no raw \x00 bytes
-   in merge rules.
+3. Byte-symbol conversion
+    Each pre-token is encoded to UTF-8 and every byte is mapped to a printable
+    Unicode surrogate before BPE sees it.  That keeps the BPE alphabet fully
+    reversible and human-readable.
 
-4. No </w> marker.
-   Word boundaries are captured implicitly by the Ġ prefix on space-leading
-   tokens.  Appending </w> would contaminate pair statistics and waste
-   merge slots on X</w> bigrams (see gap analysis).
+4. No </w> marker
+    Word boundaries are captured implicitly by the space-prefix convention.
+    Adding an explicit end-of-word marker would make the training vocabulary
+    noisier and waste merge capacity.
 """
 
 from __future__ import annotations
 
-import re
 from typing import Iterator, List, Sequence
 
+try:  # Prefer the GPT-2-compatible regex engine when present.
+    import regex as _re
+except ImportError:  # pragma: no cover - fallback for minimal environments
+    import re as _re
+
 from .byte_utils import BYTE_ENCODER
+from .bit_utils import text_to_bit_symbols
 
 
 # ---------------------------------------------------------------------------
-# GPT-2 pre-tokenization pattern (verbatim from openai/gpt-2)
+# GPT-2 pre-tokenization pattern
 # ---------------------------------------------------------------------------
 #
 # Breakdown of each alternative (left to right = higher priority):
 #
-#   '(?:s|t|re|ve|m|ll|d)   English contractions: 's  't  're  've  'm  'll  'd
-#   (?i:'s|'t|'re|'ve|'m|'ll|'d)   same, case-insensitive variant (tiktoken adds this)
-#   [^\r\n\p{L}\p{N}]?\p{L}+        optional non-letter/digit prefix + letter run
-#                                    (captures leading space + word, e.g. " hello")
-#   \p{N}{1,3}                       up to 3-digit number chunk
-#   [^\s\p{L}\p{N}]+[\r\n]*         punctuation / symbols run
-#   \s*[\r\n]+                       whitespace ending in newline(s)
-#   \s+(?!\S)                        trailing whitespace (not before non-space)
-#   \s+                              any remaining whitespace
+#   's|'t|'re|'ve|'m|'ll|'d        English contractions
+#   ?\p{L}+                        optional space + letter run
+#   ?\p{N}+                        optional space + number run
+#   ?[^\s\p{L}\p{N}]+             optional space + punctuation / symbols
+#   \s+(?!\S)                      trailing whitespace (not before non-space)
+#   \s+                             any remaining whitespace
 #
-# We use the plain ASCII / re.UNICODE version (no \p{} properties) for
-# compatibility with Python's built-in re module without regex dependency.
-# For production you may swap in the `regex` package and use \p{L}/\p{N}.
+# The ``regex`` engine understands \p{L}/\p{N}.  If it is unavailable we
+# use a close fallback that relies on ``\w`` and ``\W``.
 
-GPT2_PATTERN: re.Pattern[str] = re.compile(
-    r"""'(?:[sdmt]|ll|ve|re)"""          # contractions (lowercase)
-    r"""|'(?:[SDMT]|LL|VE|RE)"""         # contractions (uppercase)
-    r"""| ?\w+"""                        # optional space + word chars (letters, digits, _)
-    r"""| ?[^\s\w]+"""                   # optional space + punctuation / symbols
-    r"""|\s+(?!\S)"""                    # trailing whitespace (end of chunk)
-    r"""|\s+""",                         # any other whitespace run
-    re.UNICODE,
-)
+if _re.__name__ == "regex":
+    GPT2_PATTERN = _re.compile(
+        r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""",
+        _re.UNICODE,
+    )
+else:
+    GPT2_PATTERN = _re.compile(
+        r"""'(?:[sdmt]|ll|ve|re)| ?\w+| ?[^\s\w]+|\s+(?!\S)|\s+""",
+        _re.UNICODE,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -80,14 +86,14 @@ def _to_byte_symbols(token: str) -> str:
     the result is a string of printable characters.  Example:
 
         " world" (6 bytes: 0x20 0x77 0x6f 0x72 0x6c 0x64)
-        → "ĠworldĊ" (6 Unicode chars, where Ġ represents 0x20 = space)
+        → "Ġworld" (6 Unicode chars, where Ġ represents 0x20 = space)
 
     This is the same transformation GPT-2 and tiktoken apply before BPE.
     """
     return "".join(BYTE_ENCODER[b] for b in token.encode("utf-8"))
 
 
-def pre_tokenize(text: str) -> List[str]:
+def pre_tokenize(text: str, *, representation: str = "byte") -> List[str]:
     """
     Split *text* into pre-tokens using the GPT-2 regex.
 
@@ -103,15 +109,22 @@ def pre_tokenize(text: str) -> List[str]:
     if not text:
         return []
     raw_tokens: List[str] = GPT2_PATTERN.findall(text)
-    return [_to_byte_symbols(tok) for tok in raw_tokens]
+
+    if representation == "byte":
+        return [_to_byte_symbols(tok) for tok in raw_tokens]
+
+    if representation == "bit":
+        return ["".join(text_to_bit_symbols(tok)) for tok in raw_tokens]
+
+    raise ValueError("representation must be either 'byte' or 'bit'")
 
 
-def pre_tokenize_batch(texts: Sequence[str]) -> List[List[str]]:
+def pre_tokenize_batch(texts: Sequence[str], *, representation: str = "byte") -> List[List[str]]:
     """Pre-tokenize a list of documents. Returns one list per document."""
-    return [pre_tokenize(t) for t in texts]
+    return [pre_tokenize(t, representation=representation) for t in texts]
 
 
-def iter_pre_tokenize(texts: Sequence[str]) -> Iterator[List[str]]:
+def iter_pre_tokenize(texts: Sequence[str], *, representation: str = "byte") -> Iterator[List[str]]:
     """Lazy version of pre_tokenize_batch — yields one list per document."""
     for t in texts:
-        yield pre_tokenize(t)
+        yield pre_tokenize(t, representation=representation)

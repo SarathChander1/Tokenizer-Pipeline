@@ -105,6 +105,13 @@ def main() -> None:
                         help="Random seed for dataset mixing.")
     parser.add_argument("--output", type=str, default="tokenizer.json",
                         help="Path to save the trained model JSON.")
+    parser.add_argument(
+        "--representation",
+        type=str,
+        default="byte",
+        choices=["byte", "bit"],
+        help="Symbol representation used by the tokenizer pipeline.",
+    )
 
     # Data source
     parser.add_argument("--local-file", type=str, default=None,
@@ -158,6 +165,7 @@ def main() -> None:
         document_stream,
         num_merges=args.num_merges,
         min_frequency=args.min_frequency,
+        representation=args.representation,
         log_every=args.log_every,
     )
 

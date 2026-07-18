@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, Iterator, List, Mapping, Sequence, Set, Tuple
 
 from .byte_utils import BYTE_ENCODER, BYTE_DECODER, symbols_to_text
+from .bit_utils import bit_symbol_inventory
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +190,9 @@ def _apply_merge(
 def build_token_to_id(
     learned_tokens: Iterable[str],
     special_tokens: Sequence[str] = DEFAULT_SPECIAL_TOKENS,
+    *,
+    control_tokens: Sequence[str] = (),
+    base_symbols: Sequence[str] | None = None,
 ) -> Dict[str, int]:
     """
     Build a deterministic token → id mapping.
@@ -211,8 +215,12 @@ def build_token_to_id(
         if tok not in token_to_id:
             token_to_id[tok] = len(token_to_id)
 
-    # 2. All 256 base byte symbols (unconditional)
-    for sym in _ALL_BYTE_SYMBOLS:
+    for tok in control_tokens:
+        if tok not in token_to_id:
+            token_to_id[tok] = len(token_to_id)
+
+    # 2. Base symbols for the active representation (unconditional)
+    for sym in base_symbols or _ALL_BYTE_SYMBOLS:
         if sym not in token_to_id:
             token_to_id[sym] = len(token_to_id)
 
@@ -245,6 +253,8 @@ class ByteLevelBPEModel:
     merge_ranks: Dict[Tuple[str, str], int]
     token_to_id: Dict[str, int]
     special_tokens: Tuple[str, ...] = field(default=DEFAULT_SPECIAL_TOKENS)
+    control_tokens: Tuple[str, ...] = field(default=())
+    representation: str = "byte"
 
     # ------------------------------------------------------------------
     # Derived properties
@@ -336,6 +346,9 @@ def train_bpe(
     num_merges: int = 32000,
     min_frequency: int = 2,
     special_tokens: Sequence[str] = DEFAULT_SPECIAL_TOKENS,
+    control_tokens: Sequence[str] = (),
+    base_symbols: Sequence[str] | None = None,
+    representation: str = "byte",
     log_every: int = 1000,
 ) -> ByteLevelBPEModel:
     """
@@ -422,7 +435,12 @@ def train_bpe(
 
     unique_learned: List[str] = freq_sorted + extra_merge_tokens
 
-    token_to_id = build_token_to_id(unique_learned, special_tokens=special_tokens)
+    token_to_id = build_token_to_id(
+        unique_learned,
+        special_tokens=special_tokens,
+        control_tokens=control_tokens,
+        base_symbols=base_symbols,
+    )
     merge_ranks = {pair: rank for rank, pair in enumerate(merges)}
 
     return ByteLevelBPEModel(
@@ -430,4 +448,6 @@ def train_bpe(
         merge_ranks=merge_ranks,
         token_to_id=token_to_id,
         special_tokens=tuple(special_tokens),
+        control_tokens=tuple(control_tokens),
+        representation=representation,
     )
